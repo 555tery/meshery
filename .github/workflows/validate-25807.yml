@@ -1,0 +1,72 @@
+name: Validate Meshery issue 25807
+on:
+  push:
+    branches: ['ci/25807']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  healthcheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check formatting of changed Go files
+        run: |
+          files=(mesheryctl/pkg/utils/healthcheck_test.go mesheryctl/pkg/utils/testing.go mesheryctl/internal/cli/root/dashboard_context_test.go mesheryctl/internal/cli/root/system/dashboard_test.go mesheryctl/internal/cli/root/system/stop_test.go)
+          unformatted=$(gofmt -l "${files[@]}")
+          if [[ -n "$unformatted" ]]; then printf '%s\n' "$unformatted"; exit 1; fi
+      - name: Healthcheck regressions (10 runs)
+        run: |
+          go test -v -race ./mesheryctl/pkg/utils/ \
+            -run '^(TestAreAllPodsRunning|TestAreMesheryComponentsRunning|TestCheckMesheryNsDelete|TestUseFakeKubeconfigIsolatesAmbientConfig|TestIsMesheryRunningContextRespectsCancelledContext.*)$' \
+            -count=10 -timeout=10m
+      - name: Dashboard and stop regressions
+        run: |
+          go test -v -race ./mesheryctl/internal/cli/root/ ./mesheryctl/internal/cli/root/system/ \
+            -run '^(TestRootCmdDashboardContextPropagation|TestDashboardEndpointLookupContext|TestStopCmdCancelsInFlightKubernetesDelete|TestStopKubernetesDeletesHonorContext)$' \
+            -count=10 -timeout=10m
+      - name: Utils package
+        run: go test -race -short ./mesheryctl/pkg/utils/ -count=1 -timeout=10m
+      - name: Vet modified packages
+        run: go vet ./mesheryctl/pkg/utils/ ./mesheryctl/internal/cli/root/ ./mesheryctl/internal/cli/root/system/
+  cli-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Full CLI unit suite
+        run: |
+          set -o pipefail
+          go test -json -short -race ./mesheryctl/... -count=1 -timeout=15m | tee mesheryctl-test-output.json
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: mesheryctl-test-output
+          path: mesheryctl-test-output.json
+          retention-days: 7
+  cli-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.12.2
+          args: --config=../.github/.golangci.yml --timeout=10m
+          working-directory: ./mesheryctl
