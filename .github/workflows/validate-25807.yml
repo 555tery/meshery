@@ -35,6 +35,119 @@ jobs:
         run: go test -race -short ./mesheryctl/pkg/utils/ -count=1 -timeout=10m
       - name: Vet modified packages
         run: go vet ./mesheryctl/pkg/utils/ ./mesheryctl/internal/cli/root/ ./mesheryctl/internal/cli/root/system/
+  issue-acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Issue 25807 exact regression command with ambient stand-in
+        working-directory: mesheryctl
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          cat > "$tmp/ambient.py" <<'PY'
+          import http.server
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          log = root / "requests.log"
+          log.touch()
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  with log.open("a") as out:
+                      out.write(self.path + "\n")
+                  routes = {
+                      "/api/v1/namespaces/meshery/pods": {
+                          "apiVersion": "v1", "kind": "PodList",
+                          "items": [{"status": {"phase": "Running"}}],
+                      },
+                      "/apis/apps/v1/namespaces/meshery/deployments": {
+                          "apiVersion": "apps/v1", "kind": "DeploymentList",
+                          "items": [{"metadata": {"name": "meshery-operator"}}],
+                      },
+                      "/api/v1/namespaces": {
+                          "apiVersion": "v1", "kind": "NamespaceList", "items": [],
+                      },
+                  }
+                  body = routes.get(self.path.split("?")[0])
+                  if body is None:
+                      self.send_error(404)
+                      return
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.end_headers()
+                  self.wfile.write(json.dumps(body).encode())
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+          config = {
+              "apiVersion": "v1", "kind": "Config",
+              "clusters": [{"name": "ambient", "cluster": {
+                  "server": f"http://127.0.0.1:{server.server_port}"}}],
+              "contexts": [{"name": "ambient", "context": {
+                  "cluster": "ambient", "user": "ambient"}}],
+              "current-context": "ambient",
+              "users": [{"name": "ambient", "user": {}}],
+          }
+          (root / "kubeconfig.tmp").write_text(json.dumps(config))
+          (root / "kubeconfig.tmp").replace(root / "kubeconfig")
+          server.serve_forever()
+          PY
+          python3 "$tmp/ambient.py" "$tmp" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; if [[ -s "$tmp/requests.log" ]]; then cat "$tmp/requests.log"; fi; rm -rf "$tmp"' EXIT
+          for i in {1..100}; do
+            if [[ -f "$tmp/kubeconfig" ]]; then break; fi
+            sleep 0.1
+          done
+          test -s "$tmp/kubeconfig"
+          kill -0 "$pid"
+          export KUBECONFIG="$tmp/kubeconfig"
+          unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
+          go test ./pkg/utils/ -run 'TestAreAllPodsRunning|TestAreMesheryComponentsRunning|TestCheckMesheryNsDelete' -count=10
+          kill -0 "$pid"
+          if [[ -s "$tmp/requests.log" ]]; then
+            echo "Ambient Kubernetes API received unexpected requests"
+            exit 1
+          fi
+          echo "Ambient Kubernetes API requests: 0"
+      - name: Issue 25807 full utils tests without short flag
+        working-directory: mesheryctl
+        run: go test ./pkg/utils/
+      - name: Issue 25807 vet
+        working-directory: mesheryctl
+        run: go vet ./pkg/utils/
+  schemas-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: meshery
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: meshery/schemas
+          ref: master
+          path: schemas
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: schemas/go.mod
+          cache-dependency-path: schemas/go.sum
+      - name: Required schema validation and consumer audit
+        working-directory: schemas
+        run: |
+          make validate-schemas
+          make consumer-audit MESHERY_REPO=../meshery
   cli-unit:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
